@@ -15,6 +15,8 @@ import {
   listWindowsCredentialWriters,
   verifiedSwitchProfileDir,
   buildCleanTargetEnv,
+  resolveElevationNodePath,
+  elevateWindowsRelaunchWorker,
   runRelaunchJob,
   runRelaunchWorkerCli
 } from '../scripts/relaunch-worker.mjs';
@@ -1920,4 +1922,340 @@ test('relaunch-worker lives in lib/ with zero static relative imports and script
   assert.match(accountsSrc, /from\s+['"]\.\/relaunch-worker\.mjs['"]/);
   assert.doesNotMatch(launcherSrc, /from\s+['"]\.\.\/scripts\/relaunch-worker\.mjs['"]/);
   assert.match(launcherSrc, /from\s+['"]\.\/relaunch-worker\.mjs['"]/);
+});
+
+test('Issue #706: stuck elevated Antigravity.exe requests UAC handoff, releases claim lock, preserves job, and lets elevated worker complete the switch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-worker-elevate-handoff-'));
+  try {
+    const target = join(root, 'Antigravity.exe');
+    writeFileSync(target, 'fixture');
+    const jobPath = join(root, 'relaunch-job.json');
+    const ackPath = join(root, 'relaunch-ack.json');
+    const logPath = join(root, 'relaunch.log');
+    const nonce = '70600001-1234-1234-1234-1234567890ab';
+    const claimPath = join(root, `.relaunch-job.json.${nonce}.claim`);
+    writeFileSync(jobPath, JSON.stringify({
+      format: 1,
+      nonce,
+      requestedAt: Date.now(),
+      target,
+      args: ['--remote-debugging-port=0'],
+      proxyEnabled: false,
+      forceHttp1: false,
+      proxyEnv: null,
+      onboardingSync: null,
+      credentialSwitch: { accountId: 'acct-beta', expectedEmail: 'beta@example.com' },
+      ackPath,
+      logPath
+    }));
+
+    const elevateCalls = [];
+    let claimPresentDuringElevate = null;
+    let restoreCalls = 0;
+    let spawnCalls = 0;
+    const handoffRes = await runRelaunchJob(jobPath, {
+      listTargetPids: () => [88101],
+      listLanguageServerPids: () => [],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: info => {
+        elevateCalls.push(info);
+        claimPresentDuringElevate = existsSync(claimPath);
+        return true;
+      },
+      restoreCredential: async () => { restoreCalls++; return { ok: true }; },
+      spawnProcess: () => { spawnCalls++; return { pid: process.pid, on() {}, unref() {} }; },
+      settleMs: 5,
+      gracefulTimeoutMs: 20,
+      forceTimeoutMs: 20,
+      postExitSettleMs: 5,
+      verifyDelayMs: 5,
+      pollMs: 10
+    });
+
+    assert.equal(handoffRes.ok, true);
+    assert.equal(handoffRes.elevatedHandoff, true);
+    assert.equal(elevateCalls.length, 1);
+    assert.equal(elevateCalls[0].label, 'Antigravity');
+    assert.deepEqual(elevateCalls[0].pids, [88101]);
+    assert.equal(claimPresentDuringElevate, false, 'claim lock must be released before spawning elevated worker');
+    assert.equal(existsSync(jobPath), true, 'job file must stay intact for elevated worker');
+    assert.equal(restoreCalls, 0);
+    assert.equal(spawnCalls, 0);
+    const ackAfterHandoff = JSON.parse(readFileSync(ackPath, 'utf8'));
+    assert.equal(ackAfterHandoff.state, 'ready', 'handoff must not overwrite ready ACK with failure');
+
+    // Simulated elevated worker claims the preserved job, terminates elevated PID, restores credentials, and relaunches
+    let elevatedPids = [88101];
+    const elevatedRes = await runRelaunchJob(jobPath, {
+      elevated: true,
+      listTargetPids: () => elevatedPids,
+      listLanguageServerPids: () => [],
+      listWriterPids: () => [],
+      gracefulClosePid: () => { elevatedPids = []; },
+      forceKillPid: () => { elevatedPids = []; },
+      elevateSelf: () => assert.fail('elevated worker must never request elevation again'),
+      restoreCredential: async () => { restoreCalls++; return { ok: true }; },
+      spawnProcess: () => { spawnCalls++; return { pid: process.pid, on() {}, unref() {} }; },
+      settleMs: 5,
+      gracefulTimeoutMs: 20,
+      forceTimeoutMs: 20,
+      postExitSettleMs: 5,
+      verifyDelayMs: 5,
+      pollMs: 10
+    });
+
+    assert.equal(elevatedRes.ok, true);
+    assert.equal(restoreCalls, 1);
+    assert.equal(spawnCalls, 1);
+    assert.equal(existsSync(jobPath), false);
+    const finalAck = JSON.parse(readFileSync(ackPath, 'utf8'));
+    assert.equal(finalAck.state, 'launched');
+    assert.equal(finalAck.ok, true);
+    const logText = readFileSync(logPath, 'utf8');
+    assert.match(logText, /requesting UAC elevation/);
+    assert.match(logText, /elevated worker launched via UAC; handing off job/);
+    assert.match(logText, /elevated=true/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #706: UAC decline falls back cleanly, elevated worker never loops, and language_server only elevates for account switches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-worker-elevate-fallback-'));
+  try {
+    const target = join(root, 'Antigravity.exe');
+    writeFileSync(target, 'fixture');
+    const makeJob = (name, nonce, extra = {}) => {
+      const jobPath = join(root, `${name}.json`);
+      const ackPath = join(root, `${name}-ack.json`);
+      writeFileSync(jobPath, JSON.stringify({
+        format: 1,
+        nonce,
+        requestedAt: Date.now(),
+        target,
+        args: ['--remote-debugging-port=0'],
+        proxyEnabled: false,
+        forceHttp1: false,
+        proxyEnv: null,
+        onboardingSync: null,
+        ackPath,
+        ...extra
+      }));
+      return { jobPath, ackPath };
+    };
+    const fastTimings = { settleMs: 5, gracefulTimeoutMs: 20, forceTimeoutMs: 20, postExitSettleMs: 5, verifyDelayMs: 5, pollMs: 10 };
+
+    // 1. User declines UAC on stuck Antigravity.exe -> fail closed with elevated-process-running
+    const declined = makeJob('declined', '70600002-1234-1234-1234-1234567890ab');
+    let declineCalls = 0;
+    const declinedRes = await runRelaunchJob(declined.jobPath, {
+      ...fastTimings,
+      listTargetPids: () => [88201],
+      listLanguageServerPids: () => [],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: () => { declineCalls++; return false; },
+      spawnProcess: () => assert.fail('must not spawn when Antigravity is still stuck')
+    });
+    assert.equal(declineCalls, 1);
+    assert.equal(declinedRes.ok, false);
+    assert.equal(declinedRes.reason, 'elevated-process-running');
+    assert.equal(existsSync(declined.jobPath), false);
+    assert.equal(JSON.parse(readFileSync(declined.ackPath, 'utf8')).reason, 'elevated-process-running');
+
+    // 2. Already elevated worker still seeing stuck PIDs -> never calls elevateSelf again
+    const noLoop = makeJob('noloop', '70600003-1234-1234-1234-1234567890ab');
+    let loopElevateCalls = 0;
+    const noLoopRes = await runRelaunchJob(noLoop.jobPath, {
+      ...fastTimings,
+      elevated: true,
+      listTargetPids: () => [88202],
+      listLanguageServerPids: () => [],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: () => { loopElevateCalls++; return true; },
+      spawnProcess: () => assert.fail('must not spawn when Antigravity is still stuck')
+    });
+    assert.equal(loopElevateCalls, 0);
+    assert.equal(noLoopRes.ok, false);
+    assert.equal(noLoopRes.reason, 'elevated-process-running');
+
+    // 3. Stuck elevated language_server during account switch -> requests UAC; if approved hands off, if declined still reopens IDE
+    const lsSwitchApprove = makeJob('ls-sw-ok', '70600004-1234-1234-1234-1234567890ab', {
+      credentialSwitch: { accountId: 'acct-beta', expectedEmail: 'beta@example.com' }
+    });
+    let lsApproveCalls = 0;
+    const lsApproveRes = await runRelaunchJob(lsSwitchApprove.jobPath, {
+      ...fastTimings,
+      listTargetPids: () => [],
+      listLanguageServerPids: () => [88203],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: info => { lsApproveCalls++; assert.equal(info.label, 'language_server'); return true; },
+      spawnProcess: () => assert.fail('should hand off to elevated worker instead of reopening early')
+    });
+    assert.equal(lsApproveCalls, 1);
+    assert.equal(lsApproveRes.ok, true);
+    assert.equal(lsApproveRes.elevatedHandoff, true);
+    assert.equal(existsSync(lsSwitchApprove.jobPath), true);
+
+    const lsSwitchDecline = makeJob('ls-sw-no', '70600005-1234-1234-1234-1234567890ab', {
+      credentialSwitch: { accountId: 'acct-beta', expectedEmail: 'beta@example.com' }
+    });
+    let lsDeclineSpawns = 0;
+    const lsDeclineRes = await runRelaunchJob(lsSwitchDecline.jobPath, {
+      ...fastTimings,
+      listTargetPids: () => [],
+      listLanguageServerPids: () => [88204],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: () => false,
+      restoreCredential: async () => assert.fail('must skip restore when language_server survived'),
+      spawnProcess: () => { lsDeclineSpawns++; return { pid: process.pid, on() {}, unref() {} }; }
+    });
+    assert.equal(lsDeclineRes.ok, true);
+    assert.equal(lsDeclineRes.restoreFailed, true);
+    assert.equal(lsDeclineRes.reason, 'elevated-process-running');
+    assert.equal(lsDeclineSpawns, 1);
+
+    // 4. Non-switch relaunch with stuck language_server -> skips UAC and relaunches directly
+    const lsPlain = makeJob('ls-plain', '70600006-1234-1234-1234-1234567890ab');
+    let lsPlainElevateCalls = 0;
+    let lsPlainSpawns = 0;
+    const lsPlainRes = await runRelaunchJob(lsPlain.jobPath, {
+      ...fastTimings,
+      listTargetPids: () => [],
+      listLanguageServerPids: () => [88205],
+      gracefulClosePid: () => {},
+      forceKillPid: () => {},
+      elevateSelf: () => { lsPlainElevateCalls++; return true; },
+      spawnProcess: () => { lsPlainSpawns++; return { pid: process.pid, on() {}, unref() {} }; }
+    });
+    assert.equal(lsPlainElevateCalls, 0);
+    assert.equal(lsPlainSpawns, 1);
+    assert.equal(lsPlainRes.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #706: resolveElevationNodePath and elevateWindowsRelaunchWorker pass paths safely via env vars and refuse GUI Antigravity.exe', () => {
+  const existing = new Set([
+    'C:\\Program Files\\nodejs\\node.exe',
+    'C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\bin\\agy-node.exe',
+    'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+  ]);
+  const exists = p => existing.has(p);
+
+  // 1. Direct node.exe execPath
+  assert.equal(
+    resolveElevationNodePath({ execPath: 'C:\\Program Files\\nodejs\\node.exe', env: {}, exists }),
+    'C:\\Program Files\\nodejs\\node.exe'
+  );
+
+  // 2. Antigravity.exe execPath falls back to agy-node.exe before where.exe
+  assert.equal(
+    resolveElevationNodePath({
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+      env: { APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming' },
+      exists,
+      runCommand: () => assert.fail('where.exe should not run when agy-node.exe exists')
+    }),
+    'C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\bin\\agy-node.exe'
+  );
+
+  // 3. Antigravity.exe without agy-node.exe resolves via where.exe node.exe
+  assert.equal(
+    resolveElevationNodePath({
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+      env: { APPDATA: 'C:\\Users\\NoAgyNode\\AppData\\Roaming' },
+      exists,
+      runCommand: () => ({ status: 0, stdout: 'C:\\Program Files\\nodejs\\node.exe\r\n' })
+    }),
+    'C:\\Program Files\\nodejs\\node.exe'
+  );
+
+  // 4. Antigravity.exe with no standalone Node available returns '' (never spawns GUI Antigravity.exe)
+  assert.equal(
+    resolveElevationNodePath({
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+      env: {},
+      exists: p => p.endsWith('Antigravity.exe'),
+      runCommand: () => ({ status: 1, stdout: '' })
+    }),
+    ''
+  );
+
+  // 5. elevateWindowsRelaunchWorker passes script/job paths via env vars, quotes spaces, and handles UAC cancel
+  const calls = [];
+  const ok = elevateWindowsRelaunchWorker({
+    scriptPath: 'C:\\Users\\My User\\plugins\\lib\\relaunch-worker.mjs',
+    jobPath: 'C:\\Users\\My User\\data\\relaunch-job.json',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    env: { SystemRoot: 'C:\\Windows' },
+    exists,
+    runCommand: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { status: 0 };
+    }
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.ok(calls[0].args.includes('-Verb RunAs') === false);
+  const psCommand = calls[0].args[calls[0].args.length - 1];
+  assert.match(psCommand, /Start-Process -FilePath \$env:AGY_ELEV_BIN -ArgumentList \$env:AGY_ELEV_ARGS -Verb RunAs/);
+  assert.equal(psCommand.includes('My User'), false, 'user paths must never be interpolated into PowerShell command text');
+  assert.equal(calls[0].opts.env.AGY_ELEV_BIN, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(
+    calls[0].opts.env.AGY_ELEV_ARGS,
+    '"C:\\Users\\My User\\plugins\\lib\\relaunch-worker.mjs" "C:\\Users\\My User\\data\\relaunch-job.json" "--elevated"'
+  );
+
+  // Non-zero exit (UAC canceled) returns false
+  assert.equal(elevateWindowsRelaunchWorker({
+    scriptPath: 'C:\\Users\\My User\\plugins\\lib\\relaunch-worker.mjs',
+    jobPath: 'C:\\Users\\My User\\data\\relaunch-job.json',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    env: { SystemRoot: 'C:\\Windows' },
+    exists,
+    runCommand: () => ({ status: 1 })
+  }), false);
+});
+
+test('Issue #706: runRelaunchWorkerCli forwards --elevated when detaching and passes elevated: true to runJob', async t => {
+  const scriptPath = resolve('scripts/relaunch-worker.mjs');
+  const jobPath = resolve('relaunch-job.json');
+
+  // 1. Inline execution with --elevated passes { elevated: true } to runJob
+  const runJob = t.mock.fn(async () => ({ ok: true }));
+  const inlineCode = await runRelaunchWorkerCli(scriptPath, {
+    jobPath,
+    argv: [jobPath, '--elevated'],
+    platform: 'win32',
+    env: {},
+    runJob,
+    exitProcess: t.mock.fn()
+  });
+  assert.equal(inlineCode, 0);
+  assert.deepEqual(runJob.mock.calls.map(c => c.arguments), [[jobPath, { elevated: true }]]);
+
+  // 2. Detached grandchild forwards --elevated in argv
+  const unref = t.mock.fn();
+  const spawnProcess = t.mock.fn(() => ({ pid: 9090, unref }));
+  const exitProcess = t.mock.fn();
+  await runRelaunchWorkerCli(scriptPath, {
+    jobPath,
+    argv: [jobPath, '--elevated'],
+    platform: 'win32',
+    env: { AGY_RELAUNCH_FROM_CMD: '1' },
+    execPath: process.execPath,
+    spawnProcess,
+    runJob: t.mock.fn(),
+    exitProcess
+  });
+  assert.deepEqual(spawnProcess.mock.calls[0].arguments[1], [scriptPath, jobPath, '--elevated']);
+  assert.deepEqual(exitProcess.mock.calls.map(c => c.arguments), [[0]]);
 });
