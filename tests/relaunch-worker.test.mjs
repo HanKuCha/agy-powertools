@@ -2464,8 +2464,9 @@ test('P0-2: elevated worker fails closed on Over-The-Shoulder UAC user mismatch 
   try {
     const target = join(root, 'Antigravity.exe');
     writeFileSync(target, 'fixture');
-    const profileDir = join(root, 'Antigravity');
-    mkdirSync(profileDir, { recursive: true });
+    const rawProfileDir = join(root, 'Antigravity');
+    mkdirSync(rawProfileDir, { recursive: true });
+    const profileDir = verifiedSwitchProfileDir(rawProfileDir);
     const scopePath = join(profileDir, 'credential-user-scope');
     writeFileSync(scopePath, 'keep-scope');
     const appStoragePath = join(profileDir, 'app_storage.json');
@@ -2574,8 +2575,9 @@ test('P1-1 & P2-1: unverified elevated handoff fails closed instead of stranding
   try {
     const target = join(root, 'Antigravity.exe');
     writeFileSync(target, 'fixture');
-    const profileDir = join(root, 'Antigravity');
-    mkdirSync(profileDir, { recursive: true });
+    const rawProfileDir = join(root, 'Antigravity');
+    mkdirSync(rawProfileDir, { recursive: true });
+    const profileDir = verifiedSwitchProfileDir(rawProfileDir);
     const switchId = '70600088-1234-1234-1234-1234567890ab';
     const aliceEnv = { USERDOMAIN: 'CORP', USERNAME: 'Alice' };
 
